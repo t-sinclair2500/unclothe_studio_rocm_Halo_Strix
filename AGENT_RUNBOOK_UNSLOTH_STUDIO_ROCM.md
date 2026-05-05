@@ -12,7 +12,9 @@ VENV_PY="$V/bin/python"
 UNSLOTH_CLI="$V/bin/unsloth"
 ```
 
-Example: `ROCM_WHL_INDEX=https://download.pytorch.org/whl/rocm7.2/` for ROCm 7.2.x. Match `rocmX.Y` to installed ROCm; use the `ROCM_TAG` snippet in [install/amd.md](https://unsloth.ai/docs/get-started/install/amd.md) if unsure.
+**Generic AMD:** `ROCM_WHL_INDEX=https://download.pytorch.org/whl/rocm7.2/` (match `rocmX.Y` to installed ROCm; [install/amd.md](https://unsloth.ai/docs/get-started/install/amd.md) `ROCM_TAG` snippet).
+
+**Strix Halo / gfx1151:** use **`GFX1151_IDX=https://rocm.nightlies.amd.com/v2/gfx1151/`** — install **`rocm[libraries,devel]`** then **`--pre torch torchvision torchaudio`** from **that index only** (align **`rocm-sdk-*`** to **`torch`** build id). See [APPENDIX_STRIX_HALO.md](APPENDIX_STRIX_HALO.md) §4.1.
 
 ---
 
@@ -61,9 +63,16 @@ test -x "$VENV_PY" || exit 1
 
 ### 3. ROCm PyTorch into `$V`
 
-**A.** Pinned install from [install/amd.md](https://unsloth.ai/docs/get-started/install/amd.md) with `--index-url` matching your ROCm.
+**A (gfx1151 / Strix Halo).**
 
-**B.** If unsatisfiable, set index and unpinned reinstall:
+```bash
+export GFX1151_IDX="https://rocm.nightlies.amd.com/v2/gfx1151/"
+"$VENV_PY" -m pip install --index-url "$GFX1151_IDX" "rocm[libraries,devel]"
+"$VENV_PY" -m pip install --index-url "$GFX1151_IDX" --pre torch torchvision torchaudio
+# If resolver complains: pin rocm-sdk-devel / rocm-sdk-libraries-gfx1151 to same build id as torch (see APPENDIX §4.1).
+```
+
+**B (generic AMD — PyTorch.org).** Pinned install from [install/amd.md](https://unsloth.ai/docs/get-started/install/amd.md) with `--index-url` matching your ROCm; if unsatisfiable:
 
 ```bash
 export ROCM_WHL_INDEX="https://download.pytorch.org/whl/rocm7.2/"   # adjust rocmX.Y
@@ -71,7 +80,11 @@ uv pip install --python "$VENV_PY" torch torchvision torchaudio \
   --index-url "$ROCM_WHL_INDEX" --upgrade --force-reinstall
 ```
 
-Re-run step 2.
+Re-run step 2. **Hard gate:**
+
+```bash
+"$VENV_PY" -c "import torch; x=torch.tensor([1.0],device='cuda'); print(x)" || exit 1
+```
 
 ### 4. bitsandbytes (QLoRA / 4-bit)
 
@@ -83,6 +96,8 @@ Use **exact** URL and `pip install … --no-deps` from current [install/amd.md](
 
 bnb ≤ 0.49.2: NaN risk on AMD per upstream doc.
 
+**HIP 7.13:** if **`libbitsandbytes_rocm713.so` missing**, set **`BNB_ROCM_VERSION=71`** or add **`os.environ.setdefault("BNB_ROCM_VERSION","71")`** to **`sitecustomize.py`** (ROCm-only venv).
+
 ### 5. Segfault on `import unsloth` (exit 139)
 
 MoE / compile env in **`sitecustomize.py`** next to that venv’s `site-packages`:
@@ -92,22 +107,27 @@ SITE_PACKAGES="$("$VENV_PY" -c "import sysconfig; print(sysconfig.get_path('pure
 # write "$SITE_PACKAGES/sitecustomize.py" (content below)
 ```
 
-File content:
+File content (AMD Studio venv — extend only if you understand CUDA vs ROCm bnb):
 
 ```python
+from __future__ import annotations
 import os
 from pathlib import Path
-os.environ.setdefault("UNSLOTH_MOE_BACKEND", "native_torch")
+
 _compile_dir = Path.home() / ".unsloth" / "studio" / "unsloth_compiled_cache"
 _compile_dir.mkdir(parents=True, exist_ok=True)
 os.environ.setdefault("UNSLOTH_COMPILE_LOCATION", str(_compile_dir.resolve()))
+os.environ.setdefault("UNSLOTH_MOE_BACKEND", "native_torch")
+os.environ.setdefault("BNB_ROCM_VERSION", "71")
+os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "0"
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 ```
 
-Optional: same `os.environ.setdefault("UNSLOTH_MOE_BACKEND", "native_torch")` at top of `$UNSLOTH_CLI` before `unsloth_cli` import.
+Optional: same **`UNSLOTH_MOE_BACKEND`** `setdefault` at top of **`$UNSLOTH_CLI`** before **`unsloth_cli`** import.
 
 ### 6. Upgrade safety
 
-`uv pip install -U unsloth` may pull CUDA torch + `nvidia-*`. **Recovery:** rerun step 3 with `$ROCM_WHL_INDEX` (export if missing). Prefer `uv pip install -U unsloth --no-deps` then manage torch explicitly.
+`uv pip install -U unsloth` may pull CUDA torch + `nvidia-*`. **Recovery:** rerun step **3A** or **3B** (gfx1151 index or `$ROCM_WHL_INDEX`). Prefer `uv pip install -U unsloth --no-deps` then manage torch explicitly.
 
 ### 7. Studio process
 
@@ -126,10 +146,13 @@ Optional env: `HF_TOKEN`, `HF_HUB_DISABLE_XET=1` (HF issues on AMD per AMD doc).
 ```bash
 command -v hipcc && hipcc --version | head -2
 "$VENV_PY" -c "import torch; assert not str(torch.__version__).endswith('+cpu'); assert torch.cuda.is_available(); assert getattr(torch.version,'hip',None)"
+"$VENV_PY" -c "import torch; torch.tensor([1.0], device='cuda')"  # hard gate; must not segfault
 cd /tmp
 "$VENV_PY" -c "import unsloth"
 curl -s http://127.0.0.1:8888/api/health   # with Studio running; expect chat_only false when GPU path OK
 ```
+
+**Train smoke:** use **`unsloth train -c config.yaml`** with **`local_dataset` as YAML list** if using local JSONL (see [GUIDE](GUIDE_UNSLOTH_STUDIO_ROCM_AMD.md)).
 
 ---
 
@@ -140,4 +163,4 @@ curl -s http://127.0.0.1:8888/api/health   # with Studio running; expect chat_on
 
 ---
 
-Human-oriented narrative + changelog: [INSTALL.md](INSTALL.md).
+Human-oriented narrative + changelog: [GUIDE_UNSLOTH_STUDIO_ROCM_AMD.md](GUIDE_UNSLOTH_STUDIO_ROCM_AMD.md).

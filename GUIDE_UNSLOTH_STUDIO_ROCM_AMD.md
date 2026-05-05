@@ -1,6 +1,6 @@
-# Unsloth Studio fine-tuning on AMD ROCm (Linux): installation and troubleshooting
+# Unsloth Studio on AMD ROCm (Linux): installation and troubleshooting guide
 
-This document covers **[Unsloth Studio](https://unsloth.ai/docs/new/studio)** on **Linux** with **AMD ROCm**, with emphasis on **GPU fine-tuning** (LoRA / QLoRA and the Studio training UI). The typical failure mode is **CPU-only PyTorch** (`+cpu`) in the Studio virtualenv while OS ROCm is otherwise healthy. It also documents **bitsandbytes** on AMD, **`import unsloth`** segmentation faults on some ROCm builds, compile-cache location, and dependency upgrades that reinstall **CUDA** PyTorch over ROCm. **Strix Halo** / **Ryzen AI Max+** appears as an example validated configuration (large unified memory); the steps are **generic** for supported AMD + ROCm + Studio unless HIP errors require gfx-specific environment variables.
+This guide walks through installing **[Unsloth Studio](https://unsloth.ai/docs/new/studio)** on **Linux** with an **AMD GPU** and **ROCm**, fixing the common failure mode where **PyTorch is CPU-only** (`+cpu`) even though the system has a working ROCm stack. It also covers follow-up issues we have seen in the field: **bitsandbytes** on AMD, an **`import unsloth` segfault** on some ROCm setups, and **keeping Unsloth upgrades** from pulling **NVIDIA CUDA** PyTorch by mistake.
 
 **Primary references (always check for updates):**
 
@@ -16,9 +16,9 @@ This document covers **[Unsloth Studio](https://unsloth.ai/docs/new/studio)** on
 
 The public [Introducing Unsloth Studio](https://unsloth.ai/docs/new/studio) page may still say that **AMD training in Studio** is “coming soon.” In practice, when the Studio virtualenv uses **ROCm PyTorch** (not **`+cpu`**), the stack exposes the usual CUDA-compatible APIs over HIP, and Studio’s health endpoint can report **`chat_only: false`**. Treat that marketing line as **possibly outdated** and rely on the [quick diagnostic](#quick-diagnostic-is-pytorch-actually-rocm) and **`/api/health`** on your machine.
 
-### Strix Halo / Ryzen AI Max+ (context)
+### Why AMD Strix Halo shows up here
 
-**AMD Strix Halo** and **Ryzen AI Max+** systems often pair an integrated dGPU with **large unified memory**, which can help memory-heavy fine-tuning without a discrete NVIDIA GPU. **ROCm** support on consumer hardware varies by kernel and distribution. This guide’s commands are **not** Strix-specific; Strix Halo (**gfx1151**, **AMD Radeon 8060S**, etc.) is one **documented** validation point ([Example validated hardware](#example-validated-hardware-informational-only)). Use [optional env overrides](#optional-hsa_override_gfx_version) only when HIP errors indicate an ISA or gfx mismatch.
+**AMD Strix Halo** systems (including **Ryzen AI Max+** class APUs with **large unified memory**) are a common hobbyist path: the integrated dGPU can access a lot of RAM for fine-tuning without an NVIDIA card. **ROCm on consumer silicon can still be finicky** (kernel, distro, firmware). If your iGPU/dGPU is **gfx1151** (e.g. **Radeon 8060S**), use **[Track A — gfx1151 nightlies](#track-a--amd-gfx1151--strix-halo-therock-nightlies)** and [APPENDIX_STRIX_HALO.md](APPENDIX_STRIX_HALO.md) §4.1 as the **primary** wheel source—not generic **`rocm7.2`** alone. Other AMD GPUs use **Track B** or [optional env overrides](#optional-hsa_override_gfx_version) only when HIP reports ISA/gfx mismatch.
 
 ---
 
@@ -97,6 +97,25 @@ When ROCm PyTorch is loaded, **`chat_only`** should be **`false`**. If it stays 
 
 ---
 
+## Choose your ROCm PyTorch track (read before Step 1)
+
+| Hardware | Primary wheel source | Notes |
+| --- | --- | --- |
+| **AMD Strix Halo / gfx1151** (e.g. integrated **Radeon 8060S**) | **`https://rocm.nightlies.amd.com/v2/gfx1151/`** only for **`rocm`** pip metas + **`torch`** / **`torchvision`** / **`torchaudio`** | Do **not** use PyPI as the primary index for **`torch`** during install; align **`rocm-sdk-devel`** / **`rocm-sdk-libraries-gfx1151`** to the **same build id** as **`torch`**. Example validated recipe: [APPENDIX_STRIX_HALO.md](APPENDIX_STRIX_HALO.md) §4.1. Nightlies **date-stamp** — match whatever build id your index serves. |
+| **Other AMD GPUs** (RDNA desktop, MI-class, etc.) | **`https://download.pytorch.org/whl/rocmX.Y/`** matching **OS ROCm** | Same family as [install/amd.md](https://unsloth.ai/docs/get-started/install/amd.md) (`rocm7.1`, **`rocm7.2`**, …). |
+
+After installing either track, run the **hard gate** (below). **Exit 139** on a minimal **`cuda`** tensor means **stop** — fix ROCm/kernel before fine-tuning ([APPENDIX_STRIX_HALO.md](APPENDIX_STRIX_HALO.md) §4.3–4.4).
+
+```bash
+"$HOME/.unsloth/studio/unsloth_studio/bin/python" -c \
+  "import torch; print(torch.__version__); x=torch.tensor([1.0], device='cuda'); print(x)"
+echo "exit_code=$?"
+```
+
+Optional full snapshot: if you maintain a checkout that includes Unsloth Studio layout, you may have **`$HOME/.unsloth/studio/rocm_debug_snapshot.sh`** (not shipped inside this markdown bundle); run it and confirm **`EXIT_CODE=0`** in the output. Otherwise rely on the hard gate above plus **`rocm-smi`** and **`journalctl -k -n 200`** for kernel context.
+
+---
+
 ## Recommended install flow
 
 ### 0. Install or update Unsloth Studio (official entry point)
@@ -119,9 +138,26 @@ If you skip this and only `pip install unsloth` into a random venv, paths and St
 
 ### Step 1: Install ROCm PyTorch into the Studio venv
 
-Pick a **PyTorch wheel index** that matches **your ROCm major.minor** (see [PyTorch Get Started](https://pytorch.org/get-started/locally/) and [Unsloth’s AMD doc](https://unsloth.ai/docs/get-started/install/amd.md)). The AMD page shows an example index (often **`rocm7.1`** in snippets) and recommends **version caps** on `torch` / `torchvision` / `torchaudio` so the resolver does not mix incompatible builds — **try that pattern first** with **`--index-url`** set to **your** tag (e.g. **`https://download.pytorch.org/whl/rocm7.2/`** on ROCm 7.2.x). The same doc includes a shell snippet to derive **`ROCM_TAG`** from `amd-smi`, `/opt/rocm/.info/version`, or packages.
+Follow the **track** you chose in [Choose your ROCm PyTorch track](#choose-your-rocm-pytorch-track-read-before-step-1).
 
-**Studio default (works when pins fail):** if **`uv`** reports **unsatisfiable** dependencies for the pinned install (seen on some **Python 3.13 + ROCm 7.2** combos), install the **unpinned** triple from the matching index and verify:
+#### Track A — AMD gfx1151 / Strix Halo (TheRock nightlies)
+
+Use **`python -m pip`** or **`uv pip`** with **`--index-url https://rocm.nightlies.amd.com/v2/gfx1151/`** as the **only** primary index for **`rocm`** and **`torch`** installs (avoid PyPI resolving **CUDA** **`torch`**).
+
+```bash
+VENV_PY="$HOME/.unsloth/studio/unsloth_studio/bin/python"
+IDX="https://rocm.nightlies.amd.com/v2/gfx1151/"
+"$VENV_PY" -m pip install --index-url "$IDX" "rocm[libraries,devel]"
+"$VENV_PY" -m pip install --index-url "$IDX" --pre torch torchvision torchaudio
+```
+
+If pip reports version skew, install **`rocm-sdk-devel`** / **`rocm-sdk-libraries-gfx1151`** / **`rocm-sdk-core`** at the **same build id** as **`torch`** from that index. Example **informational** pins (`7.13.0a20260424`) appear in [APPENDIX_STRIX_HALO.md](APPENDIX_STRIX_HALO.md) §4.1 — **do not treat as permanent**.
+
+#### Track B — PyTorch.org `rocmX.Y` (generic AMD)
+
+Pick a **PyTorch wheel index** that matches **your ROCm major.minor** (see [PyTorch Get Started](https://pytorch.org/get-started/locally/) and [Unsloth’s AMD doc](https://unsloth.ai/docs/get-started/install/amd.md)). **Try** the AMD doc’s **pinned** pattern first with **`--index-url`** set to **your** tag (e.g. **`https://download.pytorch.org/whl/rocm7.2/`** on ROCm 7.2.x).
+
+**When pins fail:** install the **unpinned** triple from the matching index:
 
 ```bash
 VENV_PY="$HOME/.unsloth/studio/unsloth_studio/bin/python"
@@ -131,11 +167,9 @@ uv pip install --python "$VENV_PY" \
   --upgrade --force-reinstall
 ```
 
-Replace **`rocm7.2`** with the tag that matches your OS ROCm (same family as the AMD doc).
+Replace **`rocm7.2`** with the tag that matches your OS ROCm.
 
-**Why `uv`:** fast resolver; `pip` with the same index URL is equivalent if you prefer.
-
-**After either approach:** confirm **`torch`** is **not** **`+cpu`**, **`torch.version.hip`** is set, and **`torch.cuda.is_available()`** is true (see [Quick diagnostic](#quick-diagnostic-is-pytorch-actually-rocm)). On one validated setup the unpinned install resolved to **`torch 2.11.0+rocm7.2`** plus **`triton-rocm`** with large downloads.
+**After either track:** confirm **`torch`** is **not** **`+cpu`**, **`torch.version.hip`** is set, and **`torch.cuda.is_available()`** is true (see [Quick diagnostic](#quick-diagnostic-is-pytorch-actually-rocm)). Run the **hard gate** command in [Choose your ROCm PyTorch track](#choose-your-rocm-pytorch-track-read-before-step-1).
 
 **`unsloth[amd]`:** the AMD page’s **`uv pip install unsloth[amd]`** step targets a **fresh library-only** environment. **Unsloth Studio’s installer** already installs Unsloth into the Studio venv; you normally **do not** repeat that unless you are rebuilding the venv — focus here on **ROCm PyTorch** and **bitsandbytes** first.
 
@@ -156,6 +190,8 @@ Example shape only (replace URL with the doc’s current wheel):
   "https://github.com/bitsandbytes-foundation/bitsandbytes/releases/download/continuous-release_main/bitsandbytes-1.33.7.preview-py3-none-manylinux_2_24_x86_64.whl"
 ```
 
+**HIP 7.13 + preview wheel:** if import logs **`libbitsandbytes_rocm713.so` not found**, the preview wheel may only ship **`libbitsandbytes_rocm71.so`**. Set **`BNB_ROCM_VERSION=71`** (or add **`os.environ.setdefault("BNB_ROCM_VERSION", "71")`** to **`sitecustomize.py`** on a **ROCm-only** venv). **Unset** when debugging mistaken **CUDA** installs.
+
 ---
 
 ### Step 3: If `import unsloth` crashes with exit code 139 (segmentation fault)
@@ -164,14 +200,27 @@ On some ROCm configurations, Unsloth Zoo probes **`torch._grouped_mm`** during i
 
 **Mitigation:** force the MoE backend to **`native_torch`** before Unsloth imports:
 
-1. Add **`sitecustomize.py`** in the venv’s **`site-packages`** with:
+1. Add **`sitecustomize.py`** in the venv’s **`site-packages`**. **Recommended** full content for **AMD Studio venvs** (MoE, compile dir, bitsandbytes lib selection, HF Hub download mode):
 
    ```python
+   from __future__ import annotations
    import os
+   from pathlib import Path
+
+   _compile_dir = Path.home() / ".unsloth" / "studio" / "unsloth_compiled_cache"
+   _compile_dir.mkdir(parents=True, exist_ok=True)
+   os.environ.setdefault("UNSLOTH_COMPILE_LOCATION", str(_compile_dir.resolve()))
    os.environ.setdefault("UNSLOTH_MOE_BACKEND", "native_torch")
+   os.environ.setdefault("BNB_ROCM_VERSION", "71")
+   os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "0"
+   os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
    ```
 
-2. Optionally mirror the same `setdefault` at the top of **`$HOME/.unsloth/studio/unsloth_studio/bin/unsloth`** before `unsloth_cli` imports (CLI-only safety net).
+   Adjust or omit **`BNB_ROCM_VERSION`** if you use **CUDA** PyTorch in the same venv (not recommended).
+
+2. Optionally mirror **`UNSLOTH_MOE_BACKEND`** at the top of **`$HOME/.unsloth/studio/unsloth_studio/bin/unsloth`** before `unsloth_cli` imports (CLI-only safety net).
+
+**Source-tree installs:** if **`misc.py`** still runs **causal_conv1d** CUDA probes on ROCm, patch to skip when **`torch.version.hip`** is set. Ensure **`synthetic.py`** does not override **`HF_HUB_ENABLE_HF_TRANSFER`** when **`sitecustomize`** set **`0`**.
 
 This is appropriate for **AMD-only** Studio machines; do not blindly apply on NVIDIA-focused environments.
 
@@ -181,16 +230,7 @@ This is appropriate for **AMD-only** Studio machines; do not blindly apply on NV
 
 By default, Unsloth uses a directory named **`unsloth_compiled_cache`** resolved relative to the **current working directory**, so imports from different git repos can litter caches across projects.
 
-Set an **absolute** path via **`UNSLOTH_COMPILE_LOCATION`** (see [`moe_utils.py` / compile location](https://github.com/unslothai/unsloth/blob/main/unsloth_zoo/temporary_patches/moe_utils.py)). A robust pattern is to extend **`sitecustomize.py`**:
-
-```python
-from pathlib import Path
-import os
-
-_compile_dir = Path.home() / ".unsloth" / "studio" / "unsloth_compiled_cache"
-_compile_dir.mkdir(parents=True, exist_ok=True)
-os.environ.setdefault("UNSLOTH_COMPILE_LOCATION", str(_compile_dir.resolve()))
-```
+Set an **absolute** path via **`UNSLOTH_COMPILE_LOCATION`** (see [`moe_utils.py` / compile location](https://github.com/unslothai/unsloth/blob/main/unsloth_zoo/temporary_patches/moe_utils.py)). The **Step 3** **`sitecustomize.py`** block already sets **`UNSLOTH_COMPILE_LOCATION`** to **`$HOME/.unsloth/studio/unsloth_compiled_cache/`**.
 
 **Note:** `sitecustomize.py` lives under **`site-packages/`** and can be overwritten if you recreate the venv or reinstall packages aggressively; keep a copy of your snippet to reapply.
 
@@ -202,7 +242,7 @@ os.environ.setdefault("UNSLOTH_COMPILE_LOCATION", str(_compile_dir.resolve()))
 
 **Problem:** `uv pip install -U unsloth` (or `unsloth[amd]` depending on metadata) can pull **CUDA** builds of **`torch`** and **`nvidia-*`** wheels from PyPI, **replacing** your ROCm PyTorch.
 
-**Recovery:** Re-run [Step 1](#step-1-install-rocm-pytorch-into-the-studio-venv) from the **`rocm7.*`** index.
+**Recovery:** Re-run [Step 1](#step-1-install-rocm-pytorch-into-the-studio-venv) for **your track** (gfx1151 index or PyTorch.org **`rocmX.Y`**).
 
 **Habit:** After upgrading Unsloth, **reinstall** `torch` / `torchvision` / `torchaudio` from the ROCm index, or upgrade Unsloth with **`--no-deps`** and manage PyTorch explicitly.
 
@@ -223,9 +263,11 @@ After **`reset-password`**, the auth database is removed. On next start, the def
 
 Open **`http://localhost:8888`** in a browser (use SSH port forwarding if you are remote: `ssh -L 8888:127.0.0.1:8888 user@host`).
 
-Optional: set **`HF_TOKEN`** for higher Hugging Face Hub rate limits when downloading models.
+Optional: set **`HF_TOKEN`** for higher Hugging Face Hub rate limits when downloading models (e.g. `export HF_TOKEN=...` in **`~/.unsloth/studio/.env`** and load before Studio — **never commit secrets**).
 
 Optional: if Hugging Face downloads misbehave on AMD setups, the AMD guide suggests **`export HF_HUB_DISABLE_XET=1`** ([Fine-tuning LLMs on AMD GPUs with Unsloth](https://unsloth.ai/docs/get-started/install/amd.md)).
+
+**`unsloth train` + local JSONL:** prefer a **YAML config** with **`local_dataset` as a list** of absolute paths. Passing **`--local-dataset /path/file.jsonl`** alone can break path parsing (string iterated per-character in some CLI builds). Use **`--dataset`** with a Hugging Face dataset id as an alternative.
 
 **Training stack:** on AMD, **Flash Attention 2** is often unavailable; Unsloth typically falls back to **xFormers** with comparable behavior — an informational warning can usually be ignored ([same AMD page](https://unsloth.ai/docs/get-started/install/amd.md)).
 
@@ -241,6 +283,9 @@ command -v hipcc && hipcc --version | head -2
 
 # Torch in the Studio venv
 "$V/bin/python" -c "import torch; print(torch.__version__, torch.cuda.is_available(), getattr(torch.version,'hip',None))"
+
+# Hard gate (must exit 0)
+"$V/bin/python" -c "import torch; x=torch.tensor([1.0], device='cuda'); print(x)"; echo "gate_exit=$?"
 
 # Import Unsloth from a neutral cwd (not inside a random repo)
 cd /tmp
@@ -273,7 +318,7 @@ Figures vary by Unsloth and PyTorch releases; treat as planning estimates:
 
 ## Example validated hardware (informational only)
 
-One validation pass used **AMD Strix Halo–class** silicon (**gfx1151**), **ROCm 7.2.x**, device name **AMD Radeon 8060S**, with **large UMA** (unified memory), **Python 3.13** inside the Studio venv, and **Unsloth** **2026.4.x**-era packages. Your CPU model, RAM size, and package versions will differ; always prefer the diagnostic commands and upstream docs over this paragraph.
+One **end-to-end** validation pass used **AMD Strix Halo–class** silicon (**gfx1151**), **AMD Radeon 8060S**, **Ubuntu 24.04**, OEM kernel **6.17.0-1017-oem**, **HIP 7.13.x**, **`torch 2.11.0+rocm7.13.0a20260424`** from **`https://rocm.nightlies.amd.com/v2/gfx1151/`**, large **UMA**, **Python 3.13** in the Studio venv, **Unsloth 2026.4.x**, FastLanguageModel smoke, **bitsandbytes** + **`BNB_ROCM_VERSION`**, **`unsloth train`** one-step smoke, and Studio **HTTP** health. Your kernel and nightly **build ids** will differ; always prefer diagnostics and [APPENDIX_STRIX_HALO.md](APPENDIX_STRIX_HALO.md) over this paragraph.
 
 ---
 
@@ -284,6 +329,7 @@ One validation pass used **AMD Strix Halo–class** silicon (**gfx1151**), **ROC
 | 2026-05-03 | Public guide derived from internal runbook `UNSLOTH_STUDIO_ROCM_STRIX_HALO.md`: restructured for external readers, generalized repo-specific notes, added audience and quick diagnostic sections. |
 | 2026-05-04 | Added upstream-doc disclaimer, Strix Halo / UMA context, and bitsandbytes “always follow AMD doc URL” emphasis for standalone publication. |
 | 2026-05-05 | Cross-check vs [install/amd.md](https://unsloth.ai/docs/get-started/install/amd.md): ROCm 6.0+ prerequisite, pinned-vs-unpinned PyTorch flow, `unsloth[amd]` scope, bnb ≤0.49.2 note, optional `HF_HUB_DISABLE_XET` / Flash–xFormers alignment. |
+| 2026-05-05 | Added **gfx1151 / TheRock nightlies** track vs **PyTorch.org `rocmX.Y`**; **hard gate**; **`BNB_ROCM_VERSION`**; full **`sitecustomize.py`**; **`unsloth train` local dataset** note; recovery path for CUDA mistaken install; validated example references **HIP 7.13** gfx1151 stack. |
 
 ---
 
